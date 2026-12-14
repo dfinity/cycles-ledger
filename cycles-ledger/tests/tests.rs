@@ -65,7 +65,7 @@ use serde_bytes::ByteBuf;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
@@ -5530,6 +5530,85 @@ fn test_total_supply_after_upgrade() {
 }
 
 #[test]
+fn test_total_supply_after_upgrade_from_v1_1_0_and_rollback() {
+    let env = TestEnv::setup();
+    let v1_1_0_wasm = read_release_wasm(&CYCLES_LEDGER_V1_1_0_WASM);
+    let current_wasm = get_wasm("cycles-ledger");
+    // Upgrade with the empty argument `()`, as the mainnet upgrade proposals do.
+    let upgrade_to = |wasm: &Vec<u8>| {
+        env.pocket_ic
+            .upgrade_canister(env.ledger_id, wasm.clone(), Encode!(&()).unwrap(), None)
+            .unwrap()
+    };
+    let account1 = account(1, None);
+    let account2 = account(2, None);
+    let transfer = |from: Account, to: Account| {
+        env.icrc1_transfer(
+            from.owner,
+            TransferArgs {
+                from_subaccount: from.subaccount,
+                to,
+                fee: None,
+                created_at_time: None,
+                memo: None,
+                amount: Nat::from(1_000_000_000_u128),
+            },
+        )
+        .unwrap();
+    };
+    let check_total_supply = |expected: u128| {
+        assert_eq!(env.icrc1_total_supply(), expected);
+        assert_eq!(
+            env.icrc1_balance_of(account1) + env.icrc1_balance_of(account2),
+            expected
+        );
+    };
+
+    // Start from v1.1.0, which does not store the total supply.
+    env.pocket_ic
+        .reinstall_canister(
+            env.ledger_id,
+            v1_1_0_wasm.clone(),
+            Encode!(&LedgerArgs::Init(LedgerConfig::default())).unwrap(),
+            None,
+        )
+        .unwrap();
+    let fee = env.icrc1_fee();
+    env.deposit(account1, 5_000_000_000 + fee, None);
+    env.deposit(account2, 5_000_000_000 + fee, None);
+    transfer(account1, account2);
+    let mut expected_total_supply = 10_000_000_000 - fee;
+    check_total_supply(expected_total_supply);
+
+    // Upgrade to the current version, which computes and stores the total supply.
+    upgrade_to(&current_wasm);
+    check_total_supply(expected_total_supply);
+    transfer(account1, account2);
+    expected_total_supply -= fee;
+    check_total_supply(expected_total_supply);
+
+    // Roll back to v1.1.0, which changes the balances without updating the
+    // stored total supply.
+    upgrade_to(&v1_1_0_wasm);
+    check_total_supply(expected_total_supply);
+    transfer(account2, account1);
+    expected_total_supply -= fee;
+    check_total_supply(expected_total_supply);
+
+    // Upgrade to the current version again: the stored total supply is stale
+    // and must be recomputed.
+    upgrade_to(&current_wasm);
+    check_total_supply(expected_total_supply);
+
+    // Upgrade once more: the stored total supply is up to date and is used.
+    upgrade_to(&current_wasm);
+    check_total_supply(expected_total_supply);
+    transfer(account2, account1);
+    expected_total_supply -= fee;
+    check_total_supply(expected_total_supply);
+}
+
+#[test]
 fn test_icrc3_get_blocks() {
     // Utility to extract all IDs and the corresponding blcks from the given [GetBlocksResult].
     fn decode_blocks_with_ids(blocks: Vec<BlockWithId>) -> Vec<(u64, Block)> {
@@ -7928,9 +8007,98 @@ fn test_supported_standards() {
     );
 }
 
+/// A WASM published at `url`, downloaded to `test_fixtures/`.
+struct ReleaseWasm {
+    url: &'static str,
+    expected_sha256: &'static str,
+    target_filename: &'static str,
+}
+
+fn test_fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_fixtures")
+}
+
+fn downloaded_wasm_path(wasm: &ReleaseWasm) -> PathBuf {
+    Path::new(&test_fixtures_dir()).join(wasm.target_filename)
+}
+
+lazy_static! {
+    /// The tests that use the downloaded WASMs run in parallel and download the
+    /// same files, so the downloads are serialized. Without this, they write
+    /// the same path at the same time and both end up with a corrupt file.
+    static ref WASM_DOWNLOAD: Mutex<()> = Mutex::new(());
+}
+
+/// Check if the WASM file is present in `test_fixtures/` and has the expected SHA256
+/// hash. If the file is missing or has an unexpected hash, download it from its URL.
+/// Returns the content of the file.
+fn read_release_wasm(wasm: &ReleaseWasm) -> Vec<u8> {
+    let _guard = WASM_DOWNLOAD.lock().unwrap();
+
+    let out_dir = test_fixtures_dir();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let target_path = downloaded_wasm_path(wasm);
+    if target_path.exists() && verify_sha256(&target_path, wasm.expected_sha256).is_err() {
+        std::fs::remove_file(&target_path).expect("Failed to remove outdated WASM file");
+    }
+    if !target_path.exists() {
+        download_wasm(wasm, &target_path);
+    }
+    std::fs::read(target_path).unwrap()
+}
+
+fn download_wasm(wasm: &ReleaseWasm, target_path: &Path) {
+    let url = wasm.url;
+    let expected_sha256 = wasm.expected_sha256;
+
+    let response = ureq::get(url).call().expect("Failed to download WASM file");
+
+    // Download to a temporary file and only move it into place once it has
+    // the expected hash, so that a failed download never leaves a file
+    // behind that looks like a usable WASM.
+    let download_path = target_path.with_extension("download");
+    let mut file = std::fs::File::create(&download_path).expect("Failed to create target file");
+
+    std::io::copy(&mut response.into_reader(), &mut file)
+        .expect("Failed to write downloaded content");
+    drop(file);
+
+    if let Err(err) = verify_sha256(&download_path, expected_sha256) {
+        let _ = std::fs::remove_file(&download_path);
+        panic!("{}", err);
+    }
+
+    std::fs::rename(&download_path, target_path).expect("Failed to move downloaded WASM");
+}
+
+fn verify_sha256(file_path: &Path, expected: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let content = std::fs::read(file_path).expect("Failed to read downloaded file");
+    let mut hasher = Sha256::new();
+    hasher.update(&content);
+    let result = format!("{:x}", hasher.finalize());
+
+    if result == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA256 mismatch! Expected: {}, Got: {}",
+            expected, result
+        ))
+    }
+}
+
+/// The cycles ledger v1.1.0, deployed to mainnet on 2026-11-06.
+const CYCLES_LEDGER_V1_1_0_WASM: ReleaseWasm = ReleaseWasm {
+    url: "https://github.com/dfinity/cycles-ledger/releases/download/cycles-ledger-v1.1.0/cycles-ledger.wasm.gz",
+    expected_sha256: "70f8bd40d022374622b34266d2c182d2a5b711d965f3bef9e505467a84c40bce",
+    target_filename: "cycles-ledger-v1.1.0.wasm.gz",
+};
+
 mod index {
     use super::*;
-    use std::path::Path;
 
     const DEPOSIT_AMOUNT_ACCOUNT_1: u128 = 2_000_000_000;
     const DEPOSIT_AMOUNT_ACCOUNT_2: u128 = 3_000_000_000;
@@ -7938,15 +8106,11 @@ mod index {
     const WITHDRAW_AMOUNT: u128 = 1_000_000_000;
 
     fn latest_index_wasm() -> Vec<u8> {
-        maybe_download_index_wasms();
-        let wasm_path = downloaded_wasm_path(&LATEST_INDEX_WASM);
-        std::fs::read(wasm_path).unwrap()
+        read_release_wasm(&LATEST_INDEX_WASM)
     }
 
     fn mainnet_index_wasm() -> Vec<u8> {
-        maybe_download_index_wasms();
-        let wasm_path = downloaded_wasm_path(&MAINNET_INDEX_WASM);
-        std::fs::read(wasm_path).unwrap()
+        read_release_wasm(&MAINNET_INDEX_WASM)
     }
 
     struct BalancesVerifier {
@@ -8137,100 +8301,16 @@ mod index {
         Current,
     }
 
-    struct IndexWasm {
-        url: &'static str,
-        expected_sha256: &'static str,
-        target_filename: &'static str,
-    }
-
-    const MAINNET_INDEX_WASM: IndexWasm = IndexWasm {
+    const MAINNET_INDEX_WASM: ReleaseWasm = ReleaseWasm {
         url: "https://github.com/dfinity/ic/releases/download/ledger-suite-icrc-2024-11-28/ic-icrc1-index-ng-u256.wasm.gz",
         expected_sha256: "d615ea66e7ec7e39a3912889ffabfabb9b6f200584b9656789c3578fae1afac7",
         target_filename: "mainnet-ic-icrc1-index-ng-u256.wasm.gz",
     };
-    const LATEST_INDEX_WASM: IndexWasm = IndexWasm {
+    const LATEST_INDEX_WASM: ReleaseWasm = ReleaseWasm {
         url: "https://github.com/dfinity/ic/releases/download/ledger-suite-icrc-2025-10-27/ic-icrc1-index-ng-u256.wasm.gz",
         expected_sha256: "8df72887ab235f4533ee613b1bc7293ec8d62c866525b1425934cf992ef894a7",
         target_filename: "latest-ic-icrc1-index-ng-u256.wasm.gz",
     };
-
-    fn test_fixtures_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_fixtures")
-    }
-
-    fn downloaded_wasm_path(index_wasm: &IndexWasm) -> PathBuf {
-        Path::new(&test_fixtures_dir()).join(index_wasm.target_filename)
-    }
-
-    lazy_static! {
-        /// The tests that use the index WASMs run in parallel and download the
-        /// same files, so the downloads are serialized. Without this, they write
-        /// the same path at the same time and both end up with a corrupt file.
-        static ref INDEX_WASM_DOWNLOAD: Mutex<()> = Mutex::new(());
-    }
-
-    /// Check if the index WASM files are present in `test_fixtures/` and have the expected SHA256
-    /// hash. If the files are missing or have an unexpected hash, download them from their
-    /// respective URLs.
-    fn maybe_download_index_wasms() {
-        let _guard = INDEX_WASM_DOWNLOAD.lock().unwrap();
-
-        let out_dir = test_fixtures_dir();
-        std::fs::create_dir_all(&out_dir).unwrap();
-
-        for wasm in &[MAINNET_INDEX_WASM, LATEST_INDEX_WASM] {
-            let target_path = Path::new(&out_dir).join(wasm.target_filename);
-
-            if target_path.exists() && verify_sha256(&target_path, wasm.expected_sha256).is_err() {
-                std::fs::remove_file(&target_path).expect("Failed to remove outdated WASM file");
-            }
-            if !target_path.exists() {
-                download_index_wasm(wasm, &target_path);
-            }
-        }
-    }
-
-    fn download_index_wasm(index_wasm: &IndexWasm, target_path: &Path) {
-        let url = index_wasm.url;
-        let expected_sha256 = index_wasm.expected_sha256;
-
-        let response = ureq::get(url).call().expect("Failed to download WASM file");
-
-        // Download to a temporary file and only move it into place once it has
-        // the expected hash, so that a failed download never leaves a file
-        // behind that looks like a usable WASM.
-        let download_path = target_path.with_extension("download");
-        let mut file = std::fs::File::create(&download_path).expect("Failed to create target file");
-
-        std::io::copy(&mut response.into_reader(), &mut file)
-            .expect("Failed to write downloaded content");
-        drop(file);
-
-        if let Err(err) = verify_sha256(&download_path, expected_sha256) {
-            let _ = std::fs::remove_file(&download_path);
-            panic!("{}", err);
-        }
-
-        std::fs::rename(&download_path, target_path).expect("Failed to move downloaded WASM");
-    }
-
-    fn verify_sha256(file_path: &Path, expected: &str) -> Result<(), String> {
-        use sha2::{Digest, Sha256};
-
-        let content = std::fs::read(file_path).expect("Failed to read downloaded file");
-        let mut hasher = Sha256::new();
-        hasher.update(&content);
-        let result = format!("{:x}", hasher.finalize());
-
-        if result == expected {
-            Ok(())
-        } else {
-            Err(format!(
-                "SHA256 mismatch! Expected: {}, Got: {}",
-                expected, result
-            ))
-        }
-    }
 
     fn perform_transactions(
         env: &mut TestEnv,
