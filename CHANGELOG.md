@@ -4,6 +4,9 @@
 
 ## [Unreleased] - ReleaseDate
 
+* The total supply is now kept in stable memory, so it is no longer recomputed from all balances when the state is initialized after an upgrade. It is recomputed once, on the upgrade from an earlier version, and again only if an earlier version has added blocks since it was last stored (e.g., after a rollback).
+* The state is now initialized during `post_upgrade` instead of in the first message after the upgrade.
+
 ## [1.1.0] - 2026-11-06
 
 * Add support for canister settings `wasm_memory_limit`, `wasm_memory_threshold`, `log_visibility`, and `environment_variables`.

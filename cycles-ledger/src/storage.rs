@@ -22,7 +22,7 @@ use ic_certified_map::{AsHashTree, RbTree};
 use ic_stable_structures::{
     cell::Cell as StableCell,
     memory_manager::{MemoryId, MemoryManager, VirtualMemory},
-    DefaultMemoryImpl, StableBTreeMap, StableLog, Storable,
+    DefaultMemoryImpl, Memory, StableBTreeMap, StableLog, Storable,
 };
 use icrc_ledger_types::icrc2::approve::ApproveError;
 use icrc_ledger_types::icrc2::transfer_from::TransferFromError;
@@ -50,6 +50,7 @@ const EXPIRATION_QUEUE_MEMORY_ID: MemoryId = MemoryId::new(5);
 const TRANSACTION_HASH_MEMORY_ID: MemoryId = MemoryId::new(6);
 const TRANSACTION_TIMESTAMP_MEMORY_ID: MemoryId = MemoryId::new(7);
 const CONFIG_MEMORY_ID: MemoryId = MemoryId::new(8);
+const TOTAL_SUPPLY_MEMORY_ID: MemoryId = MemoryId::new(9);
 
 pub const CMC_PRINCIPAL: Principal = Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, 4, 1, 1]);
 
@@ -64,6 +65,9 @@ pub type TransactionTimeStampKey = (u64, u64);
 /// maps time stamp to block index
 pub type TransactionTimeStamps = StableBTreeMap<TransactionTimeStampKey, (), VMem>;
 pub type ConfigCell = StableCell<Config, VMem>;
+/// The total supply of cycles, and the number of blocks in the block log
+/// when the cell was last written. See `init_total_supply`.
+pub type TotalSupplyCell = StableCell<(u128, u64), VMem>;
 
 pub type ApprovalKey = (AccountKey, AccountKey);
 pub type Approvals = StableBTreeMap<ApprovalKey, (u128, u64), VMem>;
@@ -74,8 +78,6 @@ pub type Hash = [u8; 32];
 pub struct Cache {
     // The hash of the last block.
     pub phash: Option<Hash>,
-    // The total supply of cycles.
-    pub total_supply: u128,
     // The hash tree that is used to certify the chain.
     // It contains the hash and the index of the
     // last block on the chain.
@@ -534,6 +536,10 @@ pub struct State {
     pub transaction_hashes: TransactionHashes,
     pub transaction_timestamps: TransactionTimeStamps,
     pub config: ConfigCell,
+    // The total supply of cycles, i.e., the sum of all balances.
+    // Kept in stable memory so that initializing the state after an upgrade
+    // does not need to iterate over all balances.
+    pub total_supply: TotalSupplyCell,
     // In-memory cache dropped on each upgrade.
     pub cache: Cache,
 }
@@ -544,7 +550,7 @@ impl State {
     }
 
     pub fn total_supply(&self) -> u128 {
-        self.cache.total_supply
+        self.total_supply.get().0
     }
 
     // Return `Ok` if the `account` balance doesn't overflow
@@ -602,12 +608,20 @@ impl State {
         let new_balance = old_balance
             .checked_add(amount)
             .context("Overflow while changing the account balance")?;
-        self.cache.total_supply = self
+        let new_total_supply = self
             .total_supply()
             .checked_add(amount)
             .context("Overflow while changing the total supply")?;
+        self.set_total_supply(new_total_supply);
         self.balances.insert(account_key, new_balance);
         Ok(new_balance)
+    }
+
+    fn set_total_supply(&mut self, total_supply: u128) {
+        let (_, num_blocks) = *self.total_supply.get();
+        self.total_supply
+            .set((total_supply, num_blocks))
+            .expect("Failed to set the total supply");
     }
 
     /// Decreases the balance of an account of the given amount.
@@ -617,10 +631,11 @@ impl State {
         let new_balance = old_balance
             .checked_sub(amount)
             .context("Underflow while changing the account balance")?;
-        self.cache.total_supply = self
+        let new_total_supply = self
             .total_supply()
             .checked_sub(amount)
             .context("Underflow while changing the total supply")?;
+        self.set_total_supply(new_total_supply);
         if new_balance == 0 {
             self.balances.remove(&account_key);
         } else {
@@ -680,6 +695,10 @@ impl State {
         self.blocks
             .append(&Cbor(b))
             .expect("failed to append a block");
+        let (total_supply, _) = *self.total_supply.get();
+        self.total_supply
+            .set((total_supply, self.blocks.len()))
+            .expect("Failed to set the number of blocks of the total supply");
 
         // Change the certified data to point to the new block at the end of the list of blocks
         let block_idx = self.blocks.len() - 1;
@@ -706,6 +725,40 @@ impl State {
     }
 }
 
+/// Loads the total supply cell from `memory`.
+///
+/// The total supply is recomputed as the sum of all `balances` if
+/// - `memory` was never used, i.e., on the first install, or on the upgrade
+///   from a version that did not store the total supply, or
+/// - the number of blocks stored with the total supply differs from
+///   `num_blocks`, i.e., a version that did not maintain the total supply
+///   (e.g., after a rollback) has added blocks, and with them changed the
+///   balances, since it was last written.
+///
+/// Otherwise, the stored value is used without iterating over the balances.
+fn init_total_supply(memory: VMem, balances: &Balances, num_blocks: u64) -> TotalSupplyCell {
+    // `StableCell::init` uses the same check to decide whether to write the
+    // default value.
+    if memory.size() == 0 {
+        return TotalSupplyCell::new(memory, (State::compute_total_supply(balances), num_blocks))
+            .expect("failed to create the total supply cell");
+    }
+    let mut cell =
+        TotalSupplyCell::init(memory, (0, 0)).expect("failed to initialize the total supply cell");
+    let (_, stored_num_blocks) = *cell.get();
+    if stored_num_blocks != num_blocks {
+        log!(
+            P1,
+            "[init_total_supply]: recomputing the total supply because it was stored at {} blocks but there are {} blocks",
+            stored_num_blocks,
+            num_blocks
+        );
+        cell.set((State::compute_total_supply(balances), num_blocks))
+            .expect("failed to set the total supply");
+    }
+    cell
+}
+
 thread_local! {
     /// Static memory manager to manage the memory available for stable structures.
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
@@ -721,12 +774,13 @@ thread_local! {
         let (phash, hash_tree) = State::compute_last_block_hash_and_hash_tree(&blocks);
         let config = ConfigCell::init(mm.get(CONFIG_MEMORY_ID), Config::default())
             .expect("failed to initialize the config cell");
+        let total_supply =
+            init_total_supply(mm.get(TOTAL_SUPPLY_MEMORY_ID), &balances, blocks.len());
 
         RefCell::new(State {
             cache: Cache {
                 phash,
                 hash_tree,
-                total_supply: State::compute_total_supply(&balances),
                 pending_reimbursements: BTreeSet::new(),
                 next_reimbursement_id: 0,
             },
@@ -737,8 +791,18 @@ thread_local! {
             transaction_timestamps: TransactionTimeStamps::init(mm.get(TRANSACTION_TIMESTAMP_MEMORY_ID)),
             expiration_queue: ExpirationQueue::init(mm.get(EXPIRATION_QUEUE_MEMORY_ID)),
             config,
+            total_supply,
         })
     });
+}
+
+/// Initializes the state if it was not initialized yet.
+///
+/// The state is initialized lazily, on first access. Calling this in
+/// `post_upgrade` makes sure that this happens inside the upgrade, and
+/// not in the first message after it.
+pub fn initialize_state() {
+    STATE.with(|_| ());
 }
 
 pub fn read_state<R>(f: impl FnOnce(&State) -> R) -> R {
@@ -2682,8 +2746,9 @@ mod tests {
     };
 
     use super::{
-        prune_transactions, Approvals, Balances, Block, BlockLog, Cache, ConfigCell,
-        ExpirationQueue, State, TransactionHashes, TransactionTimeStamps,
+        init_total_supply, prune_transactions, Approvals, Balances, Block, BlockLog, Cache,
+        ConfigCell, ExpirationQueue, State, TotalSupplyCell, TransactionHashes,
+        TransactionTimeStamps,
     };
 
     prop_compose! {
@@ -2981,14 +3046,78 @@ mod tests {
             transaction_hashes: TransactionHashes::new(transaction_hashes_memory),
             transaction_timestamps: TransactionTimeStamps::new(transaction_timestamps_memory),
             config: ConfigCell::new(config_memory, crate::config::Config::default()).unwrap(),
+            total_supply: TotalSupplyCell::new(memory_manager.get(MemoryId::new(9)), (0, 0))
+                .unwrap(),
             cache: Cache {
                 phash: None,
-                total_supply: 0,
                 hash_tree: RbTree::default(),
                 pending_reimbursements: BTreeSet::new(),
                 next_reimbursement_id: 0,
             },
         }
+    }
+
+    #[test]
+    fn test_init_total_supply_computes_sum_of_balances_on_fresh_memory() {
+        let memory_manager = MemoryManager::init(VectorMemory::default());
+        let mut balances = Balances::new(memory_manager.get(MemoryId::new(3)));
+        balances.insert((Principal::anonymous(), [0; 32]), 1);
+        balances.insert((Principal::anonymous(), [1; 32]), 2);
+        balances.insert((Principal::management_canister(), [0; 32]), 0);
+
+        let total_supply = init_total_supply(memory_manager.get(MemoryId::new(9)), &balances, 7);
+        assert_eq!(*total_supply.get(), (3, 7));
+    }
+
+    #[test]
+    fn test_init_total_supply_reads_stored_value_without_summing_balances() {
+        let memory_manager = MemoryManager::init(VectorMemory::default());
+        let mut balances = Balances::new(memory_manager.get(MemoryId::new(3)));
+        balances.insert((Principal::anonymous(), [0; 32]), 1);
+
+        // Store a value that differs from the sum of the balances, to show
+        // that the stored value is used.
+        let mut total_supply =
+            init_total_supply(memory_manager.get(MemoryId::new(9)), &balances, 7);
+        assert_eq!(*total_supply.get(), (1, 7));
+        total_supply.set((42, 7)).unwrap();
+        drop(total_supply);
+
+        let total_supply = init_total_supply(memory_manager.get(MemoryId::new(9)), &balances, 7);
+        assert_eq!(*total_supply.get(), (42, 7));
+    }
+
+    #[test]
+    fn test_init_total_supply_recomputes_if_number_of_blocks_changed() {
+        let memory_manager = MemoryManager::init(VectorMemory::default());
+        let mut balances = Balances::new(memory_manager.get(MemoryId::new(3)));
+        balances.insert((Principal::anonymous(), [0; 32]), 1);
+
+        let mut total_supply =
+            init_total_supply(memory_manager.get(MemoryId::new(9)), &balances, 7);
+        total_supply.set((42, 7)).unwrap();
+        drop(total_supply);
+
+        // Simulate a version that does not maintain the total supply adding
+        // a block and changing the balances.
+        balances.insert((Principal::anonymous(), [1; 32]), 2);
+
+        let total_supply = init_total_supply(memory_manager.get(MemoryId::new(9)), &balances, 8);
+        assert_eq!(*total_supply.get(), (3, 8));
+    }
+
+    #[test]
+    fn test_credit_and_debit_update_stored_total_supply() {
+        let mut state = new_test_state();
+        let account = Account {
+            owner: Principal::anonymous(),
+            subaccount: None,
+        };
+        state.credit(&account, 10).unwrap();
+        assert_eq!(*state.total_supply.get(), (10, 0));
+        state.debit(&account, 4).unwrap();
+        assert_eq!(*state.total_supply.get(), (6, 0));
+        assert_eq!(state.total_supply(), 6);
     }
 
     #[test]

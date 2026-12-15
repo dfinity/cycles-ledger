@@ -51,6 +51,9 @@ fn init(ledger_args: LedgerArgs) {
 
 #[post_upgrade]
 fn post_upgrade(ledger_args: Option<LedgerArgs>) {
+    // Initialize the state here rather than in the first message after the
+    // upgrade, which has a much lower instruction limit.
+    storage::initialize_state();
     match ledger_args {
         Some(LedgerArgs::Upgrade(Some(upgrade_args))) => {
             if let Some(max_blocks_per_request) = upgrade_args.max_blocks_per_request {
@@ -542,7 +545,8 @@ pub fn encode_state_metrics(
         transaction_hashes,
         transaction_timestamps,
         config: _,
-        cache,
+        total_supply,
+        cache: _,
     }: &State,
 ) -> std::io::Result<()> {
     w.encode_gauge(
@@ -577,7 +581,7 @@ pub fn encode_state_metrics(
     )?;
     w.encode_gauge(
         "cycles_ledger_total_supply",
-        cache.total_supply as f64,
+        total_supply.get().0 as f64,
         "Total cycles supply.",
     )?;
     Ok(())
